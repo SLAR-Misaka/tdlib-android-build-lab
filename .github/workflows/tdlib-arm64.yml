@@ -1,0 +1,102 @@
+name: Build upstream TDLib for Android arm64
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/tdlib-arm64.yml"]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: tdlib-android-arm64
+  cancel-in-progress: false
+jobs:
+  tdlib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      TD_REV: 13dc0eb1222c037858df722cb0141ec436bb23b2
+      SSL_REV: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+      NDK_REV: 30.0.16248370
+    steps:
+      - name: Fetch and verify public sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          free -h
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)
+          test "$available" -ge 6000000000
+          test "$(uname -m)" = x86_64
+          grep -Ex "Pkg.Revision[[:space:]]*=[[:space:]]*${NDK_REV//./[.]}" "$ANDROID_HOME/ndk/$NDK_REV/source.properties"
+          for cmd in cmake ninja gperf php perl readelf make javac; do command -v "$cmd"; done
+          cd "$RUNNER_TEMP"
+          for spec in "tdlib/td $TD_REV td-src" "openssl/openssl $SSL_REV ssl-src"; do
+            read -r repo rev dir <<< "$spec"
+            git init -q "$dir"
+            git -C "$dir" fetch --no-tags --depth=1 "https://github.com/$repo.git" "$rev"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+          done
+      - name: Cross-compile static OpenSSL for Android API 24
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_REV"
+          export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          cd "$RUNNER_TEMP/ssl-src"
+          ./Configure android-arm64 -D__ANDROID_API__=24 -fPIC no-shared no-tests --libdir=lib --prefix="$RUNNER_TEMP/ssl-install"
+          make -s -j3 build_libs
+          make -s install_dev
+          test -s "$RUNNER_TEMP/ssl-install/lib/libssl.a"
+          test -s "$RUNNER_TEMP/ssl-install/lib/libcrypto.a"
+      - name: Generate matching TDLib C++ and Java sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP"
+          cmake -G Ninja -S "$base/td-src/example/android" -B "$base/host" -DCMAKE_BUILD_TYPE=Release -DTD_GENERATE_SOURCE_FILES=ON
+          cmake --build "$base/host" --parallel 3
+          cmake --build "$base/host" --target tl_generate_java --parallel 3
+          test -s "$base/td-src/example/android/org/drinkless/tdlib/TdApi.java"
+      - name: Build and verify Android arm64 JNI
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP"
+          ndk="$ANDROID_HOME/ndk/$NDK_REV"
+          cmake -G Ninja -S "$base/td-src/example/android" -B "$base/android" \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static -DTD_ENABLE_PCH=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384 \
+            -DOPENSSL_ROOT_DIR="$base/ssl-install" -DOPENSSL_USE_STATIC_LIBS=TRUE \
+            -DOPENSSL_INCLUDE_DIR="$base/ssl-install/include" \
+            -DOPENSSL_SSL_LIBRARY="$base/ssl-install/lib/libssl.a" \
+            -DOPENSSL_CRYPTO_LIBRARY="$base/ssl-install/lib/libcrypto.a"
+          cmake --build "$base/android" --target tdjni --parallel 3
+          so="$base/android/libtdjni.so"
+          test -s "$so"
+          readelf -hW "$so" | grep AArch64
+          readelf -lW "$so" | awk '$1=="LOAD" {n++; if ($NF!="0x4000") bad=1} END {exit !(n && !bad)}'
+          readelf -dW "$so" | tee "$base/dynamic.txt"
+          ! grep -Eq 'NEEDED.*(libssl|libcrypto|libc\+\+_shared)' "$base/dynamic.txt"
+          out="$base/package"
+          mkdir -p "$out/java/org/drinkless/tdlib" "$out/libs/arm64-v8a" "$out/licenses"
+          cp "$so" "$out/libs/arm64-v8a/"
+          cp "$base/td-src/example/android/org/drinkless/tdlib/TdApi.java" "$base/td-src/example/java/org/drinkless/tdlib/Client.java" "$out/java/org/drinkless/tdlib/"
+          cp "$base/td-src/LICENSE_1_0.txt" "$out/licenses/TDLib.txt"
+          cp "$base/ssl-src/LICENSE.txt" "$out/licenses/OpenSSL.txt"
+          {
+            printf 'TDLIB=%s\nOPENSSL=%s\nNDK=%s\nABI=arm64-v8a\nAPI=24\n' "$TD_REV" "$SSL_REV" "$NDK_REV"
+            printf 'RUNNER_IMAGE=%s\n' "${ImageVersion:-unknown}"
+            cmake --version
+            sha256sum "$ANDROID_HOME/platforms/android-34/android.jar"
+            cat "$base/dynamic.txt"
+          } > "$out/build-inputs.txt"
+          (cd "$out"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Keep public build outputs for one day
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tdlib-android-arm64-api24
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 1
