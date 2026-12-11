@@ -1,0 +1,32 @@
+name: TDLib runner preflight
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/preflight.yml"]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  runner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check workspace and Android toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          df -h "$RUNNER_TEMP"
+          free -h
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)
+          test "$available" -ge 6000000000
+          ndk="$ANDROID_HOME/ndk/30.0.16248370"
+          grep -Ex 'Pkg.Revision[[:space:]]*=[[:space:]]*30\.0\.16248370' "$ndk/source.properties"
+          compiler="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          "$compiler" --version
+          test -s "$ANDROID_HOME/platforms/android-34/android.jar"
+          cmake --version
+          ninja --version
+          printf 'int tdlib_toolchain_smoke(void) { return 0; }\n' > "$RUNNER_TEMP/tdlib-test.c"
+          "$compiler" -shared -fPIC -Wl,-z,max-page-size=16384 "$RUNNER_TEMP/tdlib-test.c" -o "$RUNNER_TEMP/tdlib-test.so"
+          readelf -hW "$RUNNER_TEMP/tdlib-test.so" | grep AArch64
+          readelf -lW "$RUNNER_TEMP/tdlib-test.so" | awk '$1=="LOAD" {n++; if ($NF!="0x4000") bad=1} END {exit !(n && !bad)}'
