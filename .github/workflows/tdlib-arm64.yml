@@ -27,7 +27,13 @@ jobs:
           test "$available" -ge 6000000000
           test "$(uname -m)" = x86_64
           grep -Ex "Pkg.Revision[[:space:]]*=[[:space:]]*${NDK_REV//./[.]}" "$ANDROID_HOME/ndk/$NDK_REV/source.properties"
-          for cmd in cmake ninja gperf php perl readelf make javac; do command -v "$cmd"; done
+          if ! command -v gperf >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 update
+            sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends gperf
+          fi
+          for cmd in cmake ninja gperf php perl readelf make javac; do
+            command -v "$cmd" || { echo "::error::Missing required tool: $cmd"; exit 1; }
+          done
           cd "$RUNNER_TEMP"
           for spec in "tdlib/td $TD_REV td-src" "openssl/openssl $SSL_REV ssl-src"; do
             read -r repo rev dir <<< "$spec"
